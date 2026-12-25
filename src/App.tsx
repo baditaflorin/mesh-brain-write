@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { MeshShell } from "@baditaflorin/mesh-common";
+import { MeshShell, initialMeshRoomId } from "@baditaflorin/mesh-common";
 import { Brain, type Mode } from "./features/brain/Brain";
 import { SettingsExtras } from "./features/settings/SettingsExtras";
 import { appConfig } from "./shared/config";
@@ -60,7 +60,7 @@ function openMeshSettings() {
 }
 
 export function App() {
-  const [roomId, setRoomId] = useState(() => readString(STORAGE.room, "default"));
+  const [roomId, setRoomId] = useState(() => initialMeshRoomId(appConfig));
   const [mode, setMode] = useState<Mode>(() => (readString(STORAGE.mode, "tap") as Mode) || "tap");
   const [prompt, setPrompt] = useState(() => readString(STORAGE.prompt, DEFAULT_PROMPT));
   const [writeDurationMin, setWriteDurationMin] = useState(() => readNumber(STORAGE.writeDur, 5));
