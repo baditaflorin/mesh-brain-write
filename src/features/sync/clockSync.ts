@@ -1,31 +1,27 @@
 /**
- * Mesh clock sync — each peer publishes its local time via Yjs awareness; we
- * compute a running offset to mesh-median time. Not NTP-grade, but stable to
- * ~10–30 ms once a few rounds have settled.
+ * Room clock: each phone publishes its local time via Yjs awareness, so every
+ * other phone knows how far its own clock is from that one.
  *
- * Algorithm:
  *   1. Every PING_INTERVAL ms, each peer publishes { t: Date.now() } into its
  *      awareness state.
- *   2. On receipt of a remote peer's awareness update, we compute
- *      offset_peer = peer.t - my.t (a single sample, no RTT correction).
- *   3. Mesh time = my Date.now() + median(offset_peer for live peers).
- *
- * The median is robust to slow phones / GC pauses. Without RTT correction the
- * absolute offset has a one-way-latency bias, but every peer applies the same
- * bias, so visible synchrony across phones is preserved.
+ *   2. For every remote peer we keep offset = peer.t - my.t. A sample can only
+ *      be too old (the message was on its way), never too young, so the largest
+ *      one is the best one.
+ *   3. Each peer also passes on the offsets it knows, so a phone that comes after
+ *      the starter has left still learns its clock from the others.
+ *   4. `nowOn(id)` is the time on the clock of that peer. The countdown runs on
+ *      the clock of the phone that started the round: a phone that joins with a
+ *      wrong clock shows the right time and cannot move the time of the others.
  */
 
 import type { WebrtcProvider } from "y-webrtc";
 
 const PING_INTERVAL_MS = 1500;
-const SAMPLE_TTL_MS = 5000;
-
-type Sample = { offset: number; receivedAt: number };
 
 export type ClockSync = {
-  meshNow: () => number;
+  /** The time on the clock of peer `id`; also after it left, if we met it. */
+  nowOn: (id: number) => number;
   destroy: () => void;
-  peerCount: () => number;
 };
 
 type Awareness = {
@@ -38,28 +34,30 @@ type Awareness = {
 
 export function createClockSync(provider: WebrtcProvider | null): ClockSync {
   if (!provider) {
-    return { meshNow: () => Date.now(), destroy: () => undefined, peerCount: () => 0 };
+    return { nowOn: () => Date.now(), destroy: () => undefined };
   }
 
   const awareness = (provider as unknown as { awareness: Awareness }).awareness;
-  const samples = new Map<number, Sample>();
+  const offsets = new Map<number, number>();
 
   const publish = () => {
-    awareness.setLocalStateField("clock", { t: Date.now() });
+    awareness.setLocalStateField("clock", { t: Date.now(), knows: [...offsets] });
+  };
+
+  const learn = (id: number, offset: number) => {
+    if (id === awareness.clientID) return;
+    offsets.set(id, Math.max(offsets.get(id) ?? -Infinity, offset));
   };
 
   const onChange = () => {
     const now = Date.now();
-    const states = awareness.getStates();
-    samples.forEach((_, id) => {
-      if (!states.has(id)) samples.delete(id);
-    });
-    states.forEach((state, id) => {
+    awareness.getStates().forEach((state, id) => {
       if (id === awareness.clientID) return;
-      const clock = state["clock"] as { t?: number } | undefined;
-      if (typeof clock?.t === "number") {
-        samples.set(id, { offset: clock.t - now, receivedAt: now });
-      }
+      const clock = state["clock"] as { t?: number; knows?: [number, number][] } | undefined;
+      if (typeof clock?.t !== "number") return;
+      const offset = clock.t - now;
+      learn(id, offset);
+      clock.knows?.forEach(([other, more]) => learn(other, offset + more));
     });
   };
 
@@ -69,28 +67,11 @@ export function createClockSync(provider: WebrtcProvider | null): ClockSync {
   const pingTimer = setInterval(publish, PING_INTERVAL_MS);
   awareness.on("change", onChange);
 
-  const meshNow = () => {
-    const cutoff = Date.now() - SAMPLE_TTL_MS;
-    const offsets: number[] = [];
-    samples.forEach((s) => {
-      if (s.receivedAt >= cutoff) offsets.push(s.offset);
-    });
-    if (offsets.length === 0) return Date.now();
-    offsets.sort((a, b) => a - b);
-    const mid = Math.floor(offsets.length / 2);
-    const median =
-      offsets.length % 2 === 1
-        ? (offsets[mid] ?? 0)
-        : ((offsets[mid - 1] ?? 0) + (offsets[mid] ?? 0)) / 2;
-    return Date.now() + median;
+  return {
+    nowOn: (id) => Date.now() + (offsets.get(id) ?? 0),
+    destroy: () => {
+      clearInterval(pingTimer);
+      awareness.off("change", onChange);
+    },
   };
-
-  const destroy = () => {
-    clearInterval(pingTimer);
-    awareness.off("change", onChange);
-  };
-
-  const peerCount = () => samples.size;
-
-  return { meshNow, destroy, peerCount };
 }

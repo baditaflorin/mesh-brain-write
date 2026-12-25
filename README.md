@@ -14,9 +14,11 @@
 A four-phase brainwriting flow over y-webrtc + Yjs:
 
 1. **Write** (default 5 min) — see the prompt, type up to 3 ideas privately
-   on your phone. Nothing is shared yet.
-2. **Release** — everyone's ideas pool into a shuffled, anonymous list.
-   No author, no order signal, no slot.
+   on your phone. Nothing is shared yet. The first phone in the room brings the
+   question and starts the clock; a phone that comes later takes over both.
+2. **Release** — the writing ends for everybody when the clock runs out or when
+   somebody taps "I'm done". Then each person releases their own ideas into a
+   shuffled, anonymous list. No author, no order signal, no slot.
 3. **Vote** — 3 dot votes per person.
 4. **Results** — top 3 highlighted.
 
@@ -29,15 +31,17 @@ Quiet Draft is designed for the first five minutes of a workshop: every writer g
 ## How it works
 
 1. Phones share a **Yjs document** over **y-webrtc**.
-2. Pending ideas live in `Y.Map<peerId, { tagSlots }>` during the write
-   phase — keyed by your stable per-device UUID. The UI shows only your own
-   pending entries.
-3. On release, the publish action atomically pushes texts into a flat
-   anonymous `Y.Array<{ id, text }>` and clears your pending slots in the
-   same Yjs transaction. The displayed order is a **deterministic shuffle**
+2. Drafts stay in the `localStorage` of your phone. They are not in the shared
+   document before you release them.
+3. On release, your phone pushes the texts into a flat anonymous
+   `Y.Array<{ id, text }>`. The displayed order is a **deterministic shuffle**
    seeded by the session's release timestamp, so every phone sees the same
-   order without one phone being authoritative.
-4. Voting tracks `Y.Map<ideaId, Y.Map<peerId, true>>` to enforce 3 dots
+   order without one phone being authoritative. In ArUco mode the display only
+   says which card it saw; the phone with that card releases the draft.
+4. A phone that enters listens for up to 8 seconds whether the room has started.
+   Every phone writes its round under its own key and the one that started first
+   counts, so two phones that did not see each other in time still agree.
+5. Voting tracks `Y.Map<ideaId, Y.Map<peerId, true>>` to enforce 3 dots
    per person.
 
 ## Experience contract
@@ -49,10 +53,11 @@ Quiet Draft is designed for the first five minutes of a workshop: every writer g
 
 ## Privacy threat model
 
-See [docs/privacy.md](docs/privacy.md). Released ideas carry no peer
-identity; pending entries are technically readable by other peers via
-the CRDT but UI-hidden — this isn't a "your boss can debug-inspect
-during a brainstorm" tool.
+See [docs/privacy.md](docs/privacy.md). Released ideas carry no name
+and no phone id, and drafts do not leave your phone before that. Somebody who
+inspects the shared document can still find out which entries were written by
+the same connection — this isn't a "your boss can debug-inspect during a
+brainstorm" tool.
 
 The release dependency and secret-scan results live in
 [docs/security-audit-2026-08-26.md](docs/security-audit-2026-08-26.md).
@@ -71,7 +76,7 @@ tag ID to a slot (1, 2, or 3).
 
 - **Mode A** — pure GitHub Pages.
 - **WebRTC** — Yjs + y-webrtc with self-hosted signaling and TURN.
-- **Clock sync** — median-offset mesh-time, identical countdown on every phone.
+- **Clock sync** — every phone counts down on the clock of the phone that started the round.
 - **ArUco** — `js-aruco2` + `ARUCO_MIP_36h12`.
 
 ```mermaid
