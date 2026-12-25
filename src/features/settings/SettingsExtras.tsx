@@ -82,8 +82,8 @@ export function SettingsExtras({
       <h3>Tag → idea slot bindings</h3>
       <p className="settings-help">
         Bind each printed tag to one of your three idea slots. Example: tag 10 → slot 1 means
-        "holding tag 10 publishes idea 1." Tags can be reused per peer because each peer's pending
-        slots are stored under their own peer ID.
+        "holding tag 10 publishes idea 1." Give every writer their own tags: a tag that is bound on
+        two phones releases a draft from both.
       </p>
 
       <ul className="brain-bindings">

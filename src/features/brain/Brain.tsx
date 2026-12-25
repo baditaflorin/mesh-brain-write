@@ -11,6 +11,7 @@ import {
   type ScannerHandle,
 } from "../markers/scanner";
 import { seededShuffle } from "./shuffle";
+import { roomRound, roundsOf, type Round } from "./round";
 
 export type Mode = "tap" | "apriltag";
 export type Phase = "write" | "release" | "vote" | "results";
@@ -19,15 +20,17 @@ type Idea = { id: string; text: string };
 
 type Session = {
   phase: Phase;
-  prompt: string;
-  startedAt: number;
-  durationMs: number;
+  round: Round | null; // null while this phone still listens whether the room has one
   releaseSeed: number; // set when entering release phase
 };
 
-type PendingPeer = {
-  tagSlots: Record<string, string>; // tagId(stringified) -> idea text
-};
+/** A card that the shared display has just seen; the phone it belongs to releases that draft. */
+type Scan = { at: number; clockOf: number };
+
+// A phone that opens a room first listens, because the room may have started already. Another
+// phone shows up after 3 to 8 seconds; when one is there, a running round arrives with it.
+const LISTEN_MS = 8_000;
+const LISTEN_TOGETHER_MS = 1_500;
 
 type Props = {
   roomId: string;
@@ -51,24 +54,20 @@ export function Brain({
   onOpenSettings,
 }: Props) {
   const [armed, setArmed] = useState(false);
-  const [session, setSession] = useState<Session>({
-    phase: "write",
-    prompt,
-    startedAt: Date.now(),
-    durationMs: writeDurationMin * 60_000,
-    releaseSeed: 0,
-  });
+  const [session, setSession] = useState<Session>({ phase: "write", round: null, releaseSeed: 0 });
+  const round = session.round;
   const [ideas, setIdeas] = useState<Idea[]>([]);
   const [votes, setVotes] = useState<Record<string, Set<string>>>({});
   const [now, setNow] = useState(Date.now());
   const [peers, setPeers] = useState(0);
   const [lastMarker, setLastMarker] = useState<number | null>(null);
 
-  // Pending ideas (per peer, 3 slots).
+  // My drafts, 3 slots. They stay on this phone until I release them.
   const [pending1, setPending1] = useState("");
   const [pending2, setPending2] = useState("");
   const [pending3, setPending3] = useState("");
 
+  const joinedAt = useRef(0);
   const previewRef = useRef<HTMLCanvasElement | null>(null);
   const scannerRef = useRef<ScannerHandle | null>(null);
 
@@ -129,14 +128,12 @@ export function Brain({
     const ySession = doc.getMap("session");
     const yIdeas = doc.getArray<Idea>("ideas");
     const yVotes = doc.getMap<Y.Map<boolean>>("votes");
-    const yPending = doc.getMap<PendingPeer>("pending");
+    const yRounds = roundsOf(doc);
 
     const readSession = () => {
       setSession({
         phase: (ySession.get("phase") as Phase | undefined) ?? "write",
-        prompt: (ySession.get("prompt") as string | undefined) ?? prompt,
-        startedAt: (ySession.get("startedAt") as number | undefined) ?? Date.now(),
-        durationMs: (ySession.get("durationMs") as number | undefined) ?? writeDurationMin * 60_000,
+        round: roomRound(doc),
         releaseSeed: (ySession.get("releaseSeed") as number | undefined) ?? 0,
       });
     };
@@ -151,21 +148,24 @@ export function Brain({
       setVotes(next);
     };
 
-    if (!ySession.has("phase")) {
-      doc.transact(() => {
-        ySession.set("phase", "write");
-        ySession.set("prompt", prompt);
-        ySession.set("startedAt", Date.now());
-        ySession.set("durationMs", writeDurationMin * 60_000);
-        ySession.set("releaseSeed", 0);
+    // Nobody has started: my question and my clock count.
+    const startRound = () => {
+      if (roomRound(doc)) return;
+      yRounds.set(myPeerId, {
+        prompt,
+        startedAt: Date.now(),
+        durationMs: writeDurationMin * 60_000,
+        clockOf: Number(meshHandle.room.peerId),
       });
-    }
+    };
+    const listenTimers = [setTimeout(startRound, LISTEN_MS)];
 
     readSession();
     readIdeas();
     readVotes();
 
     ySession.observe(readSession);
+    yRounds.observe(readSession);
     yIdeas.observe(readIdeas);
     yVotes.observeDeep(readVotes);
 
@@ -181,16 +181,19 @@ export function Brain({
     )?.awareness;
     const updatePeers = () => {
       if (!awareness) return;
-      setPeers(Math.max(0, awareness.getStates().size - 1));
+      const others = Math.max(0, awareness.getStates().size - 1);
+      setPeers(others);
+      if (others > 0 && listenTimers.length === 1) {
+        listenTimers.push(setTimeout(startRound, LISTEN_TOGETHER_MS));
+      }
     };
     awareness?.on("change", updatePeers);
     updatePeers();
 
-    // Always publish our pending slots — kept fresh by the effect below.
-    void yPending;
-
     return () => {
+      listenTimers.forEach(clearTimeout);
       ySession.unobserve(readSession);
+      yRounds.unobserve(readSession);
       yIdeas.unobserve(readIdeas);
       yVotes.unobserveDeep(readVotes);
       awareness?.off("change", updatePeers);
@@ -198,49 +201,51 @@ export function Brain({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [meshHandle]);
 
-  // Push pending ideas to Yjs.
+  // A card of mine was held up to the shared display: release that draft.
   useEffect(() => {
-    if (!meshHandle) return;
-    const yPending = meshHandle.room.doc.getMap<PendingPeer>("pending");
-    const slots: Record<string, string> = {};
-    if (pending1.trim()) slots["1"] = pending1.trim();
-    if (pending2.trim()) slots["2"] = pending2.trim();
-    if (pending3.trim()) slots["3"] = pending3.trim();
-    // Also expose them keyed by tagId for ArUco lookup.
-    const tagSlots: Record<string, string> = { ...slots };
-    Object.entries(tagBindings).forEach(([tagIdStr, slotNum]) => {
-      const slotKey = String(slotNum);
-      const text = slots[slotKey];
-      if (text) tagSlots[`tag:${tagIdStr}`] = text;
-    });
-    yPending.set(myPeerId, { tagSlots });
-  }, [pending1, pending2, pending3, meshHandle, myPeerId, tagBindings]);
+    if (!meshHandle || session.phase !== "release") return;
+    const yScans = meshHandle.room.doc.getMap<Scan>("scans");
+    const onScan = (event: Y.YMapEvent<Scan>) => {
+      event.keysChanged.forEach((tag) => {
+        const scan = yScans.get(tag);
+        const slot = tagBindings[Number(tag)];
+        // An old scan can arrive when a phone comes back; only a fresh one counts.
+        if (!slot || !scan || meshHandle.clock.nowOn(scan.clockOf) - scan.at > 5_000) return;
+        releaseDrafts([slot]);
+      });
+    };
+    yScans.observe(onScan);
+    return () => yScans.unobserve(onScan);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [meshHandle, session.phase, tagBindings, pending1, pending2, pending3]);
 
   // Animation tick.
   useEffect(() => {
     if (!meshHandle) return;
     let frame = 0;
     const tick = () => {
-      setNow(meshHandle.clock.meshNow());
+      setNow(round ? meshHandle.clock.nowOn(round.clockOf) : Date.now());
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [meshHandle]);
+  }, [meshHandle, round]);
 
   // Auto-advance write -> release when time runs out (any phone races).
   useEffect(() => {
-    if (!meshHandle) return;
+    if (!meshHandle || !round) return;
     if (session.phase !== "write") return;
-    const elapsed = now - session.startedAt;
-    if (elapsed >= session.durationMs) {
+    // A phone that has just come in may not know yet how far its clock is from the room's.
+    if (Date.now() - joinedAt.current < LISTEN_MS) return;
+    const elapsed = now - round.startedAt;
+    if (elapsed >= round.durationMs) {
       const ySession = meshHandle.room.doc.getMap("session");
       meshHandle.room.doc.transact(() => {
         ySession.set("phase", "release");
         ySession.set("releaseSeed", Math.floor(Date.now()));
       });
     }
-  }, [meshHandle, now, session]);
+  }, [meshHandle, now, session, round]);
 
   // Scanner (wall + apriltag + release).
   useEffect(() => {
@@ -280,53 +285,30 @@ export function Brain({
   function onScannedMarker(m: MarkerEvent, doc: Y.Doc | null) {
     if (!doc) return;
     setLastMarker(m.id);
-    const yPending = doc.getMap<PendingPeer>("pending");
-    const yIdeas = doc.getArray<Idea>("ideas");
-    const tagKey = `tag:${m.id}`;
-    let foundText: string | null = null;
-    let foundPeer: string | null = null;
-    let foundSlots: Record<string, string> | null = null;
-    yPending.forEach((p, peerId) => {
-      if (foundText) return;
-      const text = p?.tagSlots?.[tagKey];
-      if (text && text.trim()) {
-        foundText = text;
-        foundPeer = peerId;
-        foundSlots = p.tagSlots;
-      }
-    });
-    if (!foundText || !foundPeer || !foundSlots) return;
-    const text: string = foundText;
-    const peer: string = foundPeer;
-    const slots: Record<string, string> = foundSlots;
-    const idea: Idea = { id: crypto.randomUUID(), text: text.trim() };
-    // Clear that tag entry from the peer's pending slots.
-    const newSlots: Record<string, string> = { ...slots };
-    delete newSlots[tagKey];
-    doc.transact(() => {
-      yIdeas.push([idea]);
-      yPending.set(peer, { tagSlots: newSlots });
-    });
+    // The text is on the writer's phone, so the display only says which card it saw.
+    doc
+      .getMap<Scan>("scans")
+      .set(String(m.id), { at: Date.now(), clockOf: Number(meshHandle?.room.peerId) });
   }
 
-  const publishMyIdeas = () => {
+  const drafts = [
+    [pending1, setPending1],
+    [pending2, setPending2],
+    [pending3, setPending3],
+  ] as const;
+
+  const releaseDrafts = (slots: Array<1 | 2 | 3>) => {
     if (!meshHandle) return;
-    const doc = meshHandle.room.doc;
-    const yIdeas = doc.getArray<Idea>("ideas");
-    const yPending = doc.getMap<PendingPeer>("pending");
-    const texts = [pending1, pending2, pending3].map((t) => t.trim()).filter((t) => !!t);
-    if (texts.length === 0) return;
-    doc.transact(() => {
-      yIdeas.push(texts.map((t) => ({ id: crypto.randomUUID(), text: t })));
-      yPending.set(myPeerId, { tagSlots: {} });
-    });
-    setPending1("");
-    setPending2("");
-    setPending3("");
+    const mine = slots.map((slot) => drafts[slot - 1]!).filter(([text]) => text.trim());
+    if (mine.length === 0) return;
+    meshHandle.room.doc
+      .getArray<Idea>("ideas")
+      .push(mine.map(([text]) => ({ id: crypto.randomUUID(), text: text.trim() })));
+    mine.forEach(([, clear]) => clear(""));
   };
 
   const setPhase = (next: Phase) => {
-    if (!meshHandle) return;
+    if (!meshHandle || !round) return;
     const ySession = meshHandle.room.doc.getMap("session");
     ySession.set("phase", next);
     if (next === "release" && !session.releaseSeed) {
@@ -357,10 +339,13 @@ export function Brain({
   const myUsedDots = Object.values(votes).filter((s) => s.has(myPeerId)).length;
   const dotsLeft = 3 - myUsedDots;
 
-  const writeRemainingMs = Math.max(0, session.durationMs - (now - session.startedAt));
+  const writeRemainingMs = round ? Math.max(0, round.durationMs - (now - round.startedAt)) : 0;
   const writeRemainingS = Math.ceil(writeRemainingMs / 1000);
 
-  const arm = () => setArmed(true);
+  const arm = () => {
+    joinedAt.current = Date.now();
+    setArmed(true);
+  };
 
   const shuffledIdeas = useMemo(() => {
     if (session.releaseSeed === 0) return ideas;
@@ -450,7 +435,8 @@ export function Brain({
             <p className="brain-landing-footnote">
               {mode === "apriltag"
                 ? "Card scanning is enabled for this room."
-                : "Your room connects only after you choose to enter."}
+                : "Your room connects only after you choose to enter."}{" "}
+              If it has already started, its question and its clock count.
             </p>
           </aside>
         </main>
@@ -503,6 +489,7 @@ export function Brain({
             type="button"
             className={"brain-phase-btn" + (session.phase === p ? " brain-phase-active" : "")}
             onClick={() => setPhase(p)}
+            disabled={!round}
             aria-current={session.phase === p ? "step" : undefined}
           >
             {p}
@@ -512,7 +499,9 @@ export function Brain({
 
       <section className="brain-brief" aria-label="Writing brief">
         <p className="brain-brief-label">Today&apos;s prompt</p>
-        <p className="brain-prompt">{session.prompt}</p>
+        <p className="brain-prompt">
+          {round ? round.prompt : "Looking for the room and its question…"}
+        </p>
         <p className="brain-phase-guidance">{phaseGuidance[session.phase]}</p>
       </section>
 
@@ -522,9 +511,9 @@ export function Brain({
             <p className="brain-clock-label">Private draft window</p>
             <div
               className="brain-countdown"
-              aria-label={`${formatClock(writeRemainingS)} remaining`}
+              aria-label={round ? `${formatClock(writeRemainingS)} remaining` : "Not started yet"}
             >
-              {formatClock(writeRemainingS)}
+              {round ? formatClock(writeRemainingS) : "–:––"}
             </div>
             <p className="brain-clock-note">
               {isWall
@@ -558,7 +547,8 @@ export function Brain({
                 </label>
               ))}
               <div className="brain-write-actions">
-                <button type="button" onClick={() => setPhase("release")}>
+                <span>This ends the writing for the whole room.</span>
+                <button type="button" onClick={() => setPhase("release")} disabled={!round}>
                   I&apos;m done — go to release
                 </button>
               </div>
@@ -576,10 +566,10 @@ export function Brain({
             <div className="brain-release-tap">
               <p className="brain-board-kicker">Anonymous board</p>
               <h2>Ready when you are.</h2>
-              <p>Release only the drafts you want the room to consider.</p>
+              <p>Your drafts go to the board without your name.</p>
               <button
                 type="button"
-                onClick={publishMyIdeas}
+                onClick={() => releaseDrafts([1, 2, 3])}
                 disabled={!pending1.trim() && !pending2.trim() && !pending3.trim()}
               >
                 Release my {submittedCount} idea{submittedCount === 1 ? "" : "s"}
