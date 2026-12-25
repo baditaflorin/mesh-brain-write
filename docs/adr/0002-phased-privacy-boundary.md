@@ -1,9 +1,17 @@
 ---
 status: accepted
 date: 2026-05-12
+amended: 2026-12-25
 ---
 
 # 0002 — Phased state machine with privacy boundary
+
+> **Amended 2026-12-25.** There is no `pending` map any more: it sent every
+> draft to every phone. Drafts stay in the state and the `localStorage` of the
+> phone that wrote them, and go into `ideas[]` when the person releases them.
+> In ArUco mode the display writes only the number of the tag it has seen
+> (`scans`), and the phone that owns the tag releases that draft. The text
+> below describes the first version.
 
 ## Context
 
